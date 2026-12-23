@@ -1,0 +1,5 @@
+SET SESSION lock_wait_timeout=20;
+
+
+
+ALTER TABLE character_db_version CHANGE COLUMN required_z2819_01_characters_item_instance_text_id_fix required_z2838_01_characters_playerbot_saved_data_drop bit;
