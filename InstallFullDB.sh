@@ -90,6 +90,8 @@ FORCE_WAIT="${FORCE_WAIT_DEFAULT}"
 
 #possible search folder for core path
 DEFAULT_CORE_FOLDER="$EXPANSION_LC"
+# core folder name used by the installation guide, checked last
+GUIDE_CORE_FOLDER="mangos"
 
 # download backup address
 LAST_BACKUP_ADR="https://github.com/cmangos/${EXPANSION_LC}-db/releases/download/latest/${EXPANSION_LC}-all-backups.tar.gz"
@@ -367,13 +369,15 @@ function check_core_folders()
   true
 }
 
-# try to found CORE_PATH in current folder and parents folders.
-# will not search in root folder to avoid too much time for find
-# also limit search to 5 subfolder to not go too deep
-# if it fail CORE_PATH will remain empty
+# try to find CORE_PATH in the folders next to the current folder.
+# a folder named after the expansion is preferred to GUIDE_CORE_FOLDER
+# only the parent folder is listed: a deeper or higher search reads
+# whole folder trees, which is slow and makes OneDrive download the
+# files kept online
+# if it fails CORE_PATH will remain empty
 function try_set_core_path()
 {
-  currentFolder=$(pwd)
+  local parentFolder=$(dirname "$(pwd)")
 
   if [[ "$CORE_PATH" != "" ]]; then
     true
@@ -381,20 +385,23 @@ function try_set_core_path()
   fi
 
   IFS=$'\n'
-  #avoid searchinig in entire root
-  while [[ "$currentFolder" != "/" ]]; do
-    for foundfolder in $(find "$currentFolder" -mindepth 1 -maxdepth 5 -iname "*$DEFAULT_CORE_FOLDER*" -type d 2> /dev/null)
-    do
-      if [[ "$foundfolder" != "" ]]; then
-        if check_core_folders "$foundfolder"; then
-          CORE_PATH="${foundfolder}"
-          break
-        fi
+  for foundfolder in $(find "$parentFolder" -mindepth 1 -maxdepth 1 -iname "*$DEFAULT_CORE_FOLDER*" -type d 2> /dev/null)
+  do
+    if [[ "$foundfolder" != "" ]]; then
+      if check_core_folders "$foundfolder"; then
+        CORE_PATH="${foundfolder}"
+        break
       fi
-    done
-    currentFolder=$(dirname "$currentFolder")
+    fi
   done
   IFS="$OLDIFS"
+
+  if [[ "$CORE_PATH" = "" ]] && check_core_folders "$parentFolder/$GUIDE_CORE_FOLDER"; then
+    # the guide folder name does not tell the expansion: check the core project name
+    if grep -qF "project(CMaNGOS_${EXPANSION})" "$parentFolder/$GUIDE_CORE_FOLDER/CMakeLists.txt" 2> /dev/null; then
+      CORE_PATH="$parentFolder/$GUIDE_CORE_FOLDER"
+    fi
+  fi
 
   if [[ "$CORE_PATH" != "" ]]; then
     true
@@ -413,7 +420,7 @@ function try_set_mysql_path()
   fi
 
   local foundMysqlPath=$(type -P "mysql" 2> /dev/null)
-  if [ foundMysqlPath != "" ]
+  if [[ "$foundMysqlPath" != "" ]]
   then
     MYSQL_PATH="$foundMysqlPath"
   else
@@ -452,6 +459,16 @@ print_underline()
   echo "${1//?/${2:--}}"
 }
 
+# read one key into CHOICE. A menu needs a single key: Enter typed after it is
+# still pending when the next prompt is shown, so an empty answer is asked again
+function read_menu_choice()
+{
+  CHOICE=""
+  while [[ "$CHOICE" = "" ]]; do
+    read -n 1 -e -p "Please enter your choice.....: " CHOICE || exit 1
+  done
+}
+
 function print_header()
 {
   clear
@@ -487,13 +504,23 @@ function set_try_root_connect_to_db
     return
   fi
 
+  if [ "$showstatus" = true ] && ! check_mysql_binary; then
+    echo ">>> $ERRORS"
+    wait_key
+    false
+    return
+  fi
+
   while true; do
     if [ "$showstatus" = true ]; then
       clear
       print_underline "Root access required to continue" "="
       echo
-      read -e -p    "Enter MySQL root user...........: " ROOTUSERNAME
-      read -e -s -p "Enter MySQL root password.......: " ROOTPASSWORD
+      ROOTUSERNAME=""
+      while [[ "$ROOTUSERNAME" = "" ]]; do
+        read -e -p    "Enter MySQL root user...........: " ROOTUSERNAME || exit 1
+      done
+      IFS= read -r -e -s -p "Enter MySQL root password.......: " ROOTPASSWORD
       echo "**********"
       echo -n "Checking mysql database accessibility with root access..."
     fi
@@ -505,7 +532,7 @@ function set_try_root_connect_to_db
       echo ">>> $ERRORS"
       STATUS_ROOT_SUCCESS=false
       read -n 1 -e -p "Do you want to retry? (y/N).....: " CHOICE
-      if [ "${CHOICE}" = "y" ] || [ "${CHOICE}" = "Y"]; then
+      if [ "${CHOICE}" = "y" ] || [ "${CHOICE}" = "Y" ]; then
         continue
       fi
       false
@@ -1803,7 +1830,10 @@ function create_and_fill_world_db()
 
   if [[ "${STATUS_WORLD_DB_FOUND}" = true ]]; then
     if [ ! -z $DB_WORLDDB_VERSION ]; then
-      backup_create "WORLD"
+      if ! backup_create "WORLD"; then
+        false
+        return
+      fi
     fi
   fi
 
@@ -1836,7 +1866,10 @@ function create_and_fill_char_db()
   fi
 
   if [ "${STATUS_CHAR_DB_FOUND}" = true ] && [ ! -z $DB_CHARDB_VERSION ]; then
-    backup_create "CHAR"
+    if ! backup_create "CHAR"; then
+      false
+      return
+    fi
   fi
 
   create_database "CHAR"
@@ -1862,7 +1895,10 @@ function create_and_fill_realm_db()
   fi
 
   if [ "${STATUS_REALM_DB_FOUND}" = true ] && [ ! -z $DB_REALMDB_VERSION ]; then
-    backup_create "REALM"
+    if ! backup_create "REALM"; then
+      false
+      return
+    fi
   fi
 
   create_database "REALM"
@@ -2109,7 +2145,7 @@ function print_last_backup_list()
     local fName=$(basename "$currFile")
     echo "$fName"
     ((count++))
-  done < <(printf '%s\n' backups/${EXPANSION_LC}-db_*.gz | sort -zVr)
+  done < <(printf '%s\n' backups/${EXPANSION_LC}-db_*.gz | sort -Vr)
   IFS="$OLDIFS"
 
   if [[ count -le 1 ]]; then
@@ -2195,7 +2231,6 @@ function build_backup_filename()
 # valid dbname: WORLD, CHAR, REALM, LOGS
 function backup_create()
 {
-  clear
   check_dbs_accessibility
   local compress=${2:-true}
   local filename=""
@@ -2210,7 +2245,7 @@ function backup_create()
   esac
 
   if ! build_backup_filename $1; then
-    echo ">>> ERROR: Unable to generate backup file name, some core version unavailable?"
+    echo ">>> ERROR: Unable to read '$dbname' core version, backup aborted!"
     false
     return
   fi
@@ -2334,6 +2369,7 @@ function backup_restore_all_last()
   local lastCharFile=""
   local lastRealmFile=""
   local lastLogsFile=""
+  local allGood=true
   IFS=$'\n'
   while read -r currFile; do
     if [ ! -f "${currFile}" ]; then
@@ -2384,12 +2420,20 @@ function backup_restore_all_last()
       break;
     fi
 
-  done < <(printf '%s\n' backups/${EXPANSION_LC}-db_*.gz | sort -zVr)
+  done < <(printf '%s\n' backups/${EXPANSION_LC}-db_*.gz | sort -Vr)
   IFS="$OLDIFS"
 
   for filename in "${filenames[@]}"; do
-    backup_restore_file "$filename" $1
+    if ! backup_restore_file "$filename" $1; then
+      allGood=false
+    fi
   done
+
+  if [ "$allGood" = false ]; then
+    false
+    return
+  fi
+  true
 }
 
 function backup_restore()
@@ -2413,7 +2457,7 @@ function backup_restore()
     echo "> ${count}) $fName"
     filenames+=("$currFile")
     ((count++))
-  done < <(printf '%s\n' backups/${EXPANSION_LC}-db_${1}_*.gz | sort -zVr)
+  done < <(printf '%s\n' backups/${EXPANSION_LC}-db_${1}_*.gz | sort -Vr)
   IFS="$OLDIFS"
   echo "> 9) Go to previous menu"
 
@@ -2466,7 +2510,7 @@ function manage_realmlist_menu()
     echo "> 4) Refresh realm list"
     echo "> 9) Return to main menu"
     echo
-    read -n 1 -e -p "Please enter your choice.....: " CHOICE
+    read_menu_choice
 
     case $CHOICE in
       "1") realm_edit; wait_key;;
@@ -2492,7 +2536,7 @@ function backup_create_db_menu()
     echo "> 4) Create a new backup of '${LOGS_DB_NAME}' databases"
     echo "> 9) Go to previous menu"
     echo
-    read -n 1 -e -p "Please enter your choice.....: " CHOICE
+    read_menu_choice
 
     case $CHOICE in
       "1") backup_create "WORLD"; wait_key;;
@@ -2518,7 +2562,7 @@ function backup_restore_db_menu()
     echo "> 4) Restore previous backup of '${LOGS_DB_NAME}' databases"
     echo "> 9) Go to previous menu"
     echo
-    read -n 1 -e -p "Please enter your choice.....: " CHOICE
+    read_menu_choice
 
     case $CHOICE in
       "1") backup_restore "WORLD"; wait_key;;
@@ -2544,7 +2588,7 @@ function manage_backup_menu()
     echo "> 4) Delete a backup file"
     echo "> 9) Go to previous menu"
     echo
-    read -n 1 -e -p "Please enter your choice.....: " CHOICE
+    read_menu_choice
 
     case $CHOICE in
       "1") download_latest_backup_file;;
@@ -2576,7 +2620,7 @@ function advanced_db_install_menu()
 	echo "> 8) Create and fill playerbots db"
     echo "> 9) Return to previous menu"
     echo
-    read -n 1 -e -p "Please enter your choice.....: " CHOICE
+    read_menu_choice
 
     case $CHOICE in
       "1") check_settings_menu;;
@@ -2615,7 +2659,7 @@ function full_db_install_menu()
     echo "> 8) Advanced database management menu"
     echo "> 9) Return to main menu"
     echo
-    read -n 1 -e -p "Please enter your choice.....: " CHOICE
+    read_menu_choice
 
     case $CHOICE in
       "1") create_all_databases_and_user; wait_key;;
@@ -2638,6 +2682,8 @@ function check_settings_menu()
     local mysql_ok=false
     local core_path_ok=false
     local connection_ok=false
+    local root_only=false
+    local user_error=""
     if ! check_mysql_binary; then
       current_errors+=("$ERRORS")
       mysql_ok=false
@@ -2645,7 +2691,12 @@ function check_settings_menu()
       mysql_ok=true
       echo -ne "Connecting to DB server, please wait..."
       if ! try_connect_to_db; then
-        current_errors+=("$ERRORS")
+        if [ "$STATUS_ROOT_SUCCESS" = true ]; then
+          root_only=true
+          user_error="$ERRORS"
+        else
+          current_errors+=("$ERRORS")
+        fi
         connection_ok=false
       fi
       echo -ne "\033[0K\r"
@@ -2664,9 +2715,14 @@ function check_settings_menu()
       for err in "${current_errors[@]}";do
         echo ">>> $err"
       done
-    else
+    elif [ "$root_only" = false ]; then
       echo
       check_dbs_accessibility
+    fi
+    if [ "$root_only" = true ]; then
+      echo "Root access is working."
+      echo "User '$MYSQL_USERNAME' cannot connect: $user_error"
+      echo "This is normal before the full installation (4 in the main menu), which creates this user."
     fi
     if [[ "$STATUS_USER_SUCCESS" = false ]] && [[ "$STATUS_ROOT_SUCCESS" = false ]]; then
       echo ">>> At least root access or user access should be possible to exit from this menu"
@@ -2687,7 +2743,7 @@ function check_settings_menu()
       echo "> 9) Exit"
     fi
     echo
-    read -n 1 -e -p "Please enter your choice.....: " CHOICE
+    read_menu_choice
 
     case $CHOICE in
       "1") change_mysql_settings; save_settings; set_sql_queries;;
@@ -2742,7 +2798,7 @@ function main_menu()
     echo "> 7) Manage your DB backup"
     echo "> 9) Quit"
     echo
-    read -n 1 -e -p "Please enter your choice.....: " CHOICE
+    read_menu_choice
 
     case $CHOICE in
       "1") check_settings_menu;;
@@ -2772,7 +2828,6 @@ function auto_script_create_all()
   show_mysql_settings
 
   if [[ "$3" != "DeleteAll" ]]; then
-    clear
     if ! are_you_sure "DeleteAll"; then
       false
       return
@@ -2834,7 +2889,6 @@ function auto_script_create_all_db_and_user()
   show_mysql_settings
 
   if [[ "$3" != "DeleteAll" ]]; then
-    clear
     if ! are_you_sure "DeleteAll"; then
       false
       return
@@ -2917,15 +2971,30 @@ function auto_script_apply_core_update()
 # do a backup
 function auto_script_backup()
 {
+  local allGood=true
   show_mysql_settings
   echo
   echo "Starting to backup your database ..."
-  backup_create "WORLD"
-  if [[ "$1" = "full" ]];then
-    backup_create "CHAR"
-    backup_create "REALM"
-    backup_create "LOGS"
+  if ! backup_create "WORLD"; then
+    allGood=false
   fi
+  if [[ "$1" = "full" ]];then
+    if ! backup_create "CHAR"; then
+      allGood=false
+    fi
+    if ! backup_create "REALM"; then
+      allGood=false
+    fi
+    if ! backup_create "LOGS"; then
+      allGood=false
+    fi
+  fi
+
+  if [ "$allGood" = false ]; then
+    false
+    return
+  fi
+  true
 }
 
 # restore previous backup
@@ -2956,7 +3025,10 @@ function auto_script_restore()
     return
   fi
 
-  backup_restore_file $1 $2
+  if ! backup_restore_file $1 $2; then
+    false
+    return
+  fi
 
   true
 }
@@ -3061,7 +3133,9 @@ if [[ "$1" = "-Config" ]]; then
 fi
 
 if [[ "$1" = "-Backup" ]]; then
-  auto_script_backup $2
+  if ! auto_script_backup $2; then
+    exit 1
+  fi
   exit 0
 fi
 
